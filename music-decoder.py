@@ -28,7 +28,6 @@ API_KEY = os.environ.get("API_KEY", None)
 class MusicExtractor:
     """
     Generic class to extract audio tracks and match metadata
-    Based on pyacoustid
     """
 
     __source_file: str
@@ -39,49 +38,15 @@ class MusicExtractor:
     __logger: logging.Logger
     __silence_start_re = re.compile(r" silence_start: (?P<start>[0-9]+(\.?[0-9]*))$")
     __silence_end_re = re.compile(r" silence_end: (?P<end>[0-9]+(\.?[0-9]*)) ")
-    __total_duration_re = re.compile(r"size=[^ ]+ time=(?P<hours>[0-9]{2}):(?P<minutes>[0-9]{2}):(?P<seconds>[0-9\.]{5}) bitrate=")
+    __total_duration_re = re.compile(
+        r"size=[^ ]+ time=(?P<hours>[0-9]{2}):(?P<minutes>[0-9]{2}):(?P<seconds>[0-9\.]{5}) bitrate="
+    )
 
     # public variables to set silence threshold or duration - OK for most cases
     silence_threshold: int = -60
     silence_duration: float = 0.3
-    # set minimum duration of a track, 20 is OK in most cases
+    # set minimum duration of a track in seconds, 20 is OK in most cases
     min_track_duration: int = 20
-    # you can define a table for transliteration if you codepage is not US English
-    transliterate_table = {
-        "ё": "yo",
-        "а": "a",
-        "б": "b",
-        "в": "v",
-        "г": "g",
-        "д": "d",
-        "е": "e",
-        "ж": "zh",
-        "з": "z",
-        "и": "i",
-        "й": "y",
-        "к": "k",
-        "л": "l",
-        "м": "m",
-        "н": "n",
-        "о": "o",
-        "п": "p",
-        "р": "r",
-        "с": "s",
-        "т": "t",
-        "у": "u",
-        "ф": "f",
-        "х": "h",
-        "ц": "c",
-        "ч": "ch",
-        "ш": "sh",
-        "щ": "shch",
-        "ъ": "",
-        "ы": "y",
-        "ь": "",
-        "э": "e",
-        "ю": "yu",
-        "я": "ya",
-    }
 
     def __init__(
         self,
@@ -153,7 +118,7 @@ class MusicExtractor:
         self.__output_format = pattern
 
     @property
-    def export_file(self) -> str:
+    def export_file(self) -> str | None:
         return self.__export_file
 
     @export_file.setter
@@ -256,7 +221,7 @@ class MusicExtractor:
         if not export_file:
             export_file = self.export_file
 
-        if not self.__is_readable_file(export_file):
+        if not (export_file and self.__is_readable_file(export_file)):
             return tracks
 
         start_time = 0.0
@@ -324,9 +289,11 @@ class MusicExtractor:
             start_time, end_time = track_info[0], track_info[1]
             duration = end_time - start_time
             out_filename = self.output_format.format(indx, i=indx)
-            self.__logger.debug("{}: start={:.02f}, end={:.02f}, duration={:.02f}".format(out_filename, start_time, end_time, duration))
+            self.__logger.debug(
+                "{}: start={:.02f}, end={:.02f}, duration={:.02f}".format(out_filename, start_time, end_time, duration)
+            )
             duration_mins, duration_secs = int(duration / 60), int(duration % 60)
-            self.__logger.info("Created \"%s\" (duration is %d:%02d)", out_filename, duration_mins, duration_secs)
+            self.__logger.info('Created "%s" (duration is %d:%02d)', out_filename, duration_mins, duration_secs)
             self.__logged_subprocess(
                 (
                     ffmpeg.input(self.source_file, ss=start_time, t=duration)
@@ -358,7 +325,9 @@ class MusicExtractor:
         try:
             results = acoustid.match(API_KEY, filepath)
         except acoustid.NoBackendError:
-            self.__logger.error("Chromaprint library/tool not found, see https://acoustid.org/chromaprint for instructions")
+            self.__logger.error(
+                "Chromaprint library/tool not found, see https://acoustid.org/chromaprint for instructions"
+            )
             return None
         except acoustid.FingerprintGenerationError:
             self.__logger.error("Chromaprint fingerprint could not be calculated")
@@ -414,7 +383,6 @@ class MusicExtractor:
         title: str,
         new_name: bool = True,
         delete_file: bool = False,
-        transliterate: bool = False,
         old_id3: bool = False,
     ) -> bool:
         """
@@ -425,7 +393,6 @@ class MusicExtractor:
         :param title: title for metadata / renamed file
         :param change_name: if set = source file will be renamed to new name
         :param delete_file: if set = source fill will be deleted
-        :param transliterate: if set = Russian letters will become same looking English
         """
         filepath = self.__make_fullpath(filepath)
         if not self.__is_readable_file(filepath):
@@ -441,25 +408,9 @@ class MusicExtractor:
             audio.save()
 
         if new_name:
-            new_name = artist + " -- " + title
-            if transliterate:
-                final_name = ""
-                for letter in new_name:
-                    lower_letter = letter.lower()
-                    if lower_letter in self.transliterate_table:
-                        tmp_letter = self.transliterate_table[lower_letter]
-                        # some transliterated letters can have 2+ chars in US English,
-                        # so we need to make sure only first letter is capital
-                        if lower_letter != letter:
-                            tmp_letter = tmp_letter[0].upper() + tmp_letter[1:]
-                        letter = tmp_letter
-
-                    final_name += letter
-            else:
-                final_name = new_name
-
+            final_name = artist + " -- " + title
             # remove possibly offensive chars in FAT32/VFAT FS: generally speaking, only 1-byte chars in non-Unicode codepage are safe
-            # e.g. CP1251 will work in most cases, but UTF chars are only in VFAR
+            # e.g. CP1251 will work in most cases, but UTF chars are only in VFAT
             # see https://en.wikipedia.org/wiki/File_Allocation_Table#VFAT_long_file_names
             final_name = re.sub(r"[:@\\/!]", "", final_name)
             # we don't want our file names be over 200 symbols
@@ -475,23 +426,29 @@ class MusicExtractor:
                 pass
             except (OSError, FileNotFoundError) as file_exceptions:
                 self.__logger.error(
-                    'Can\'t create a new file "%s", the following exception occurred: %s',
+                    'Can not create a new file "%s", the following exception occurred: %s',
                     final_fullpath,
                     file_exceptions,
                 )
                 return False
             except Exception as other_exception:
-                self.__logger.error('Can\'t create a new file "%s", a generic exception occurred: %s', final_fullpath, other_exception)
+                self.__logger.error(
+                    'Can not create a new file "%s", a generic exception occurred: %s', final_fullpath, other_exception
+                )
                 return False
 
         if delete_file:
             try:
                 os.remove(filepath)
             except OSError as file_exceptions:
-                self.__logger.error('Can\'t remove file "%s", the following exception occurred: %s', filepath, file_exceptions)
+                self.__logger.error(
+                    'Can not remove file "%s", the following exception occurred: %s', filepath, file_exceptions
+                )
                 return False
             except Exception as other_exception:
-                self.__logger.error('Can\'t remove file "%s", a generic exception occurred: %s', filepath, other_exception)
+                self.__logger.error(
+                    'Can not remove file "%s", a generic exception occurred: %s', filepath, other_exception
+                )
                 return False
 
         return True
@@ -511,7 +468,9 @@ class MusicExtractor:
             if metadata is None:
                 self.__logger.info("Can not proceed with updating due to no metadata for %s", file)
                 continue
-            self.update_metadata(filepath=file, artist=metadata[0], title=metadata[1], new_name=new_name, delete_file=delete_file)
+            self.update_metadata(
+                filepath=file, artist=metadata[0], title=metadata[1], new_name=new_name, delete_file=delete_file
+            )
             self.__logger.info("Graceful sleep for %s seconds...", delay)
             time.sleep(delay)
 
@@ -557,7 +516,11 @@ def main():
     )
     args = parser.parse_args()
     extractor = MusicExtractor(
-        input_file=args.input, debug_mode=args.debug, output_dir=args.output_dir, output_format=args.format, export_file=args.export_file
+        input_file=args.input,
+        debug_mode=args.debug,
+        output_dir=args.output_dir,
+        output_format=args.format,
+        export_file=args.export_file,
     )
     # examples
     # detect tracks and create files only (no metadata ops)
