@@ -161,3 +161,4 @@ generated_inventory
 *.mp4
 *.mka
 /out*/
+/tmp/

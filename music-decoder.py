@@ -7,7 +7,10 @@ Author: Vladimir Yakovlev <i@vyakovlev.com>
 """
 
 from __future__ import annotations
+import mutagen
 from mutagen.easyid3 import EasyID3
+from mutagen.id3 import ID3, TPE1, TIT2, ID3NoHeaderError
+from pathlib import Path
 import acoustid
 import argparse
 import ffmpeg
@@ -19,7 +22,6 @@ import subprocess
 import sys
 import time
 
-
 # Get your own API key at the Acoustid Web for your application.
 # http://acoustid.org/
 API_KEY = os.environ.get("API_KEY", None)
@@ -30,12 +32,6 @@ class MusicExtractor:
     Generic class to extract audio tracks and match metadata
     """
 
-    __source_file: str
-    __debug_mode: bool
-    __output_dir: str
-    __output_format: str
-    __export_file: str | None
-    __logger: logging.Logger
     __silence_start_re = re.compile(r" silence_start: (?P<start>[0-9]+(\.?[0-9]*))$")
     __silence_end_re = re.compile(r" silence_end: (?P<end>[0-9]+(\.?[0-9]*)) ")
     __total_duration_re = re.compile(
@@ -50,32 +46,51 @@ class MusicExtractor:
 
     def __init__(
         self,
-        input_file: str,
+        input_file: str | None = None,
+        input_dir: str | None = None,
         debug_mode: bool = False,
         output_dir: str = "out",
         output_format: str = "chunk_{:04d}.mp3",
         export_file: str | None = None,
+        shell_mode: bool = False,
     ) -> None:
-        self.source_file = input_file
+        self.input_file = input_file
+        self.input_dir = input_dir
         self.debug_mode = debug_mode
         self.output_dir = output_dir
         self.output_format = output_format
         self.export_file = export_file
+        self.shell_mode = shell_mode
         logging_level = logging.DEBUG if debug_mode else logging.INFO
         logging.basicConfig(level=logging_level, format="%(message)s")
         self.__logger = logging.getLogger(__file__)
         self.__logger.setLevel(logging_level)
 
     @property
-    def source_file(self) -> str:
-        return self.__source_file
+    def input_file(self) -> str | None:
+        return self.__input_file
 
-    @source_file.setter
-    def source_file(self, file: str):
-        if self.__is_readable_file(file):
-            self.__source_file = file
-        else:
-            raise FileNotFoundError(f'Input file "{file}" is not found!')
+    @input_file.setter
+    def input_file(self, input_file: str | None):
+        self.__input_file = input_file
+        if input_file is not None:
+            if self.__is_readable_file(input_file):
+                self.__input_file = input_file
+            else:
+                raise FileNotFoundError(f'Input file "{input_file}" is not found!')
+
+    @property
+    def input_dir(self) -> str | None:
+        return self.__input_dir
+
+    @input_dir.setter
+    def input_dir(self, input_dir: str | None):
+        self.__input_dir = input_dir
+        if input_dir is not None:
+            if os.path.exists(input_dir) and os.path.isdir(input_dir) and os.access(input_dir, os.R_OK):
+                self.__input_dir = input_dir
+            else:
+                raise FileNotFoundError(f'Input dir "{input_dir}" is not accessible!')
 
     @property
     def debug_mode(self) -> bool:
@@ -147,6 +162,15 @@ class MusicExtractor:
         self.__logger.debug("Running command: %s", subprocess.list2cmdline(cmd_line))
         return subprocess.Popen(cmd_line, *args, **kwargs)
 
+    def _get_confirmation(self, msg: str, yes=True) -> bool:
+        default_reply = "Y/n (Yes" if yes else "y/N (No"
+        reply = input(f"{msg}\n{default_reply} if you just press enter)").strip()
+        if reply == "":
+            return True if yes else False
+        if reply in ("y", "yes", "Y", "Yes"):
+            return True
+        return False
+
     def detect_tracks(self) -> list[tuple]:
         """
         Detects tracks: finds offsets between silence blocks
@@ -157,7 +181,7 @@ class MusicExtractor:
         end_time = None
         p = self.__logged_subprocess(
             (
-                ffmpeg.input(self.source_file)
+                ffmpeg.input(self.input_file)
                 .filter(
                     "silencedetect",
                     n=f"{self.silence_threshold}dB",
@@ -229,7 +253,7 @@ class MusicExtractor:
         # examines 10 minutes which should be sufficient for most cases and does not take too much time
         p = self.__logged_subprocess(
             (
-                ffmpeg.input(self.source_file, ss=start_time, t=600)
+                ffmpeg.input(self.input_file, ss=start_time, t=600)
                 .filter("silencedetect", n=f"{self.silence_threshold}dB", d=self.silence_duration)
                 .output("-", format="null")
                 .compile()
@@ -296,7 +320,7 @@ class MusicExtractor:
             self.__logger.info('Created "%s" (duration is %d:%02d)', out_filename, duration_mins, duration_secs)
             self.__logged_subprocess(
                 (
-                    ffmpeg.input(self.source_file, ss=start_time, t=duration)
+                    ffmpeg.input(self.input_file, ss=start_time, t=duration)
                     .output(
                         os.path.join(self.output_dir, out_filename),
                         audio_bitrate="256k",
@@ -394,18 +418,79 @@ class MusicExtractor:
         :param change_name: if set = source file will be renamed to new name
         :param delete_file: if set = source fill will be deleted
         """
+        def create_blank_metadata():
+            audio = mutagen.File(filepath, easy=True)
+            try:
+                tags = ID3(filepath)
+                tags.delete()
+            except ID3NoHeaderError:
+                pass
+
+            try:
+                audio.add_tags()
+            except ID3NoHeaderError:
+                pass
+
+            audio["artist"], audio["title"] = "UNKNOWN", "UNKNOWN"
+            return
+
+        is_ok = True  # if run in not-interactive
+
         filepath = self.__make_fullpath(filepath)
         if not self.__is_readable_file(filepath):
             self.__logger.error('Update metadata can not open file "%s" for reading', filepath)
             return False
 
-        audio = EasyID3(filepath)
-        audio["artist"] = artist
-        audio["title"] = title
-        if old_id3:
-            audio.save(v1=2)
-        else:
+        audio = mutagen.File(filepath)
+        if audio.tags is None:
+            audio.add_tags()
+            audio.tags.add(TPE1(encoding=3, text=["Blank tag"]))
+            audio.tags.add(TIT2(encoding=3, text=["Blank tag"]))
             audio.save()
+
+        if audio.tags.get('TPE1') is None or audio.tags.get('TIT2') is None:
+            tags = ID3(filepath)
+            tags.delete()
+            audio.tags.add(TPE1(encoding=3, text=["Unknown"]))
+            audio.tags.add(TIT2(encoding=3, text=["Unknown"]))
+            audio.save()
+
+        # except ID3NoHeaderError:
+        #     create_blank_metadata()
+        #     audio = EasyID3(filepath)
+
+        # if audio.get("artist") is None or audio.get("title") is None:
+        #     create_blank_metadata()
+
+        if self.shell_mode:
+            # curr_artist, curr_title = audio["artist"], audio["title"]
+            # if type(curr_artist) is list:
+            #     curr_artist = curr_artist[0]
+            # if type(curr_title) is list:
+            #     curr_title = curr_title[0]
+            artist_fields = audio.tags['TPE1'].text
+            curr_artist = artist_fields[0] if type(artist_fields) is list else artist_fields
+            title_fields = audio.tags['TIT2'].text
+            curr_title = title_fields[0] if type(title_fields) is list else title_fields
+            print(
+                f"Getting ready to update metadata...\nFilename: {filepath}\nArtist: {curr_artist}\nTitle: {curr_title}"
+            )
+            is_ok = self._get_confirmation(
+                f"--> Update metadata as following?\nArtist: {artist}\nTitle: {title}", yes=True
+            )
+
+        if is_ok:
+            audio.tags['TPE1'].text = artist
+            audio.tags['TIT2'].text = title
+            audio.save()
+
+            # curr_title = [audio.tags['TIT2'].text][0]
+            # audio["artist"] = artist
+            # audio["title"] = title
+            # if old_id3:
+            #     audio.save(v1=2)
+            # else:
+            #     audio.save()
 
         if new_name:
             final_name = artist + " -- " + title
@@ -420,36 +505,49 @@ class MusicExtractor:
 
             final_name += ".mp3"
             final_fullpath = os.path.join(self.output_dir, final_name)
-            try:
-                shutil.copy(src=filepath, dst=final_fullpath)
-            except shutil.SameFileError:
-                pass
-            except (OSError, FileNotFoundError) as file_exceptions:
-                self.__logger.error(
-                    'Can not create a new file "%s", the following exception occurred: %s',
-                    final_fullpath,
-                    file_exceptions,
+            if self.shell_mode:
+                print(f"Getting ready to update filename:\nOld name: {filepath}")
+                is_ok = self._get_confirmation(
+                    f"--> Update/rename file as following?\nNew name: {final_fullpath}", yes=True
                 )
-                return False
-            except Exception as other_exception:
-                self.__logger.error(
-                    'Can not create a new file "%s", a generic exception occurred: %s', final_fullpath, other_exception
-                )
-                return False
+
+            if is_ok:
+                try:
+                    shutil.copy(src=filepath, dst=final_fullpath)
+                except shutil.SameFileError:
+                    return True
+                except (OSError, FileNotFoundError) as file_exceptions:
+                    self.__logger.error(
+                        'Can not create a new file "%s", the following exception occurred: %s',
+                        final_fullpath,
+                        file_exceptions,
+                    )
+                    return False
+                except Exception as other_exception:
+                    self.__logger.error(
+                        'Can not create a new file "%s", a generic exception occurred: %s',
+                        final_fullpath,
+                        other_exception,
+                    )
+                    return False
 
         if delete_file:
-            try:
-                os.remove(filepath)
-            except OSError as file_exceptions:
-                self.__logger.error(
-                    'Can not remove file "%s", the following exception occurred: %s', filepath, file_exceptions
-                )
-                return False
-            except Exception as other_exception:
-                self.__logger.error(
-                    'Can not remove file "%s", a generic exception occurred: %s', filepath, other_exception
-                )
-                return False
+            if self.shell_mode:
+                is_ok = self._get_confirmation(f"--> Delete old file {filepath}", yes=True)
+
+            if is_ok:
+                try:
+                    os.remove(filepath)
+                except OSError as file_exceptions:
+                    self.__logger.error(
+                        'Can not remove file "%s", the following exception occurred: %s', filepath, file_exceptions
+                    )
+                    return False
+                except Exception as other_exception:
+                    self.__logger.error(
+                        'Can not remove file "%s", a generic exception occurred: %s', filepath, other_exception
+                    )
+                    return False
 
         return True
 
@@ -462,7 +560,14 @@ class MusicExtractor:
         :param delay: query delay for acoustid.org - make sure to set <3 to avoid api token being blocked
         :return: returns True for success or False
         """
+        if self.input_dir:
+            self.__logger.info('Copying files from input dir "%s" to "%s"', self.input_dir, self.output_dir)
+            # for input_file in Path(self.input_dir).iterdir():
+            #     if input_file.is_file():
+            #         shutil.copy2(input_file, Path(self.output_dir))
+
         filenames = os.listdir(self.output_dir)
+
         for file in filenames:
             metadata = self.match_metadata(filepath=file)
             if metadata is None:
@@ -477,16 +582,21 @@ class MusicExtractor:
         return True
 
 
-def main():
+def main() -> bool:
     """
     Set of simple tasks to run the music extractor
     """
     parser = argparse.ArgumentParser(description="Music extractor")
     parser.add_argument(
-        "--input",
+        "--input-file",
         "-i",
         help="Specify an input recording in any format that ffmpeg can parse",
-        required=True,
+        default=None,
+    )
+    parser.add_argument(
+        "--input-dir",
+        help="Specify an recordings dir (for mass tagging/proper names)",
+        default=None,
     )
     parser.add_argument(
         "--format",
@@ -509,6 +619,13 @@ def main():
         help="Enable verbose (debug) mode",
     )
     parser.add_argument(
+        "--shell",
+        "--interactive",
+        "-s",
+        action="store_true",
+        help="Enable interactive (shell) mode: you will be asked before updating file data",
+    )
+    parser.add_argument(
         "--export-file",
         "-e",
         help="Specify an export file in TSV (title\tduration\tartist\t...)",
@@ -516,19 +633,34 @@ def main():
     )
     args = parser.parse_args()
     extractor = MusicExtractor(
-        input_file=args.input,
+        input_file=args.input_file,
+        input_dir=args.input_dir,
         debug_mode=args.debug,
         output_dir=args.output_dir,
         output_format=args.format,
         export_file=args.export_file,
+        shell_mode=args.shell,
     )
+
+    if args.input_file is None and args.input_dir is None:
+        print(
+            "There are two common ways to run the script: specify a recording in mp4/mkv/etc, that will be parsed, or "
+            "specify an directory with existing recordings for mass tagging or renaming of files to author - title.\n"
+            "You can also debug the script or add your own logic as you like."
+        )
+        return False
+
     # examples
     # detect tracks and create files only (no metadata ops)
     # detection in in create_files, so you don't usually need to run it separately
     # extractor.detect_tracks()
-    print(f"Working on {args.input}, output will go to {args.output_dir} dir...")
-    extractor.create_files()
-    extractor.mass_update(new_name=True)
+    if args.input_file:
+        print(f"Working on {args.input_file} recording file, output will go to {args.output_dir} dir...")
+        extractor.create_files()
+    else:
+        print(f"Working on {args.input_dir} recordings dir, files will be updated there...")
+
+    extractor.mass_update(new_name=True, delete_file=True)  # original files will be removed!
 
     # find metadata and update 1 file only
     # file1 = "./2m_1.mp3"
@@ -544,7 +676,10 @@ def main():
     #     # updates a requested file, use ID3v1 (old players), do not create an artist + title.mp3
     #     extractor.update_metadata(filepath=file2, artist=md2[0], title=md2[1], new_name=True)
     print("Done")
+    return True
 
 
 if __name__ == "__main__":
-    main()
+    if API_KEY is None:
+        print("API_KEY env variable should be set if you plan to use Acoustid!")
+    sys.exit(not main())
