@@ -10,8 +10,10 @@ from __future__ import annotations
 from mutagen.easyid3 import EasyID3
 import acoustid
 import argparse
+import csv
 import ffmpeg
 import logging
+import math
 import re
 import os
 import shutil
@@ -55,12 +57,18 @@ class MusicExtractor:
         output_dir: str = "out",
         output_format: str = "chunk_{:04d}.mp3",
         export_file: str | None = None,
+        duration_tolerance: float = 3.0,
     ) -> None:
         self.source_file = input_file
         self.debug_mode = debug_mode
         self.output_dir = output_dir
         self.output_format = output_format
         self.export_file = export_file
+        if not math.isfinite(duration_tolerance) or duration_tolerance < 0:
+            raise ValueError("Duration tolerance must be a finite, non-negative number")
+        self.duration_tolerance = duration_tolerance
+        self._file_metadata = {}
+        self._created_files = None
         logging_level = logging.DEBUG if debug_mode else logging.INFO
         logging.basicConfig(level=logging_level, format="%(message)s")
         self.__logger = logging.getLogger(__file__)
@@ -205,7 +213,9 @@ class MusicExtractor:
 
         if len(chunk_starts) > len(chunk_ends):
             # Finished with non-silence.
-            chunk_ends.append(end_time or 10000000.0)
+            if end_time is None:
+                end_time = float(ffmpeg.probe(self.source_file)["format"]["duration"])
+            chunk_ends.append(end_time)
 
         all_tracks = list(zip(chunk_starts, chunk_ends))
         # tracks = [t for t in all_tracks if (t[1] - t[0]) >= self.min_track_duration]
@@ -214,58 +224,56 @@ class MusicExtractor:
 
     def get_tracks_from_export(self, export_file: str | None = None) -> list[tuple]:
         """
-        Detects tracks: uses export TSV file to find track start + end time
+        Match detected chunks to playlist rows, including merged adjacent pairs.
+        Rows must follow playback order; unmatched chunks retain AcoustID fallback.
         """
-        tracks = []
-
+        export_file = export_file or self.export_file
         if not export_file:
-            export_file = self.export_file
-
-        if not (export_file and self.__is_readable_file(export_file)):
-            return tracks
-
-        start_time = 0.0
-        # find when first track starts (e.g. your stream is not when you clicked play)
-        # examines 10 minutes which should be sufficient for most cases and does not take too much time
-        p = self.__logged_subprocess(
-            (
-                ffmpeg.input(self.source_file, ss=start_time, t=600)
-                .filter("silencedetect", n=f"{self.silence_threshold}dB", d=self.silence_duration)
-                .output("-", format="null")
-                .compile()
-            )
-            + ["-nostats"],
-            stderr=subprocess.PIPE,
-        )
-        output = p.communicate()[1]
-        if p.returncode != 0:
-            self.__logger.error(output)
-            return tracks
-
-        try:
-            output = output.decode("utf-8")
-        except AttributeError:
-            pass
-
-        # Chunks start when silence ends, and chunks end when silence starts.
-        for line in output.splitlines():
-            silence_end_match = self.__silence_end_re.search(line)
-            if silence_end_match:
-                start_time = float(silence_end_match.group("end"))
-                break
-
-        with open(export_file, "rt", encoding="utf-8") as export_fd:
-            while line := export_fd.readline():
-                data = line.rstrip().split("\t")
-                if len(data) < 3:
+            return self.detect_tracks()
+        playlist = []
+        with open(export_file, "rt", encoding="utf-8-sig", newline="") as export_fd:
+            for line_number, row in enumerate(csv.reader(export_fd, delimiter="\t"), start=1):
+                if not row or not any(field.strip() for field in row):
                     continue
-                title, artist = data[0], data[2]
-                track_start = start_time
-                track_mins, track_secs = map(float, data[1].split(":"))
-                track_end = track_start + 60 * track_mins + track_secs
-                start_time = track_end
-                tracks.append((track_start, track_end, artist, title))
+                row = [field.strip() for field in row]
+                if not playlist and len(row) >= 3 and row[1].lower() == "duration":
+                    continue
+                if len(row) < 3 or not row[0] or not row[2]:
+                    raise ValueError(f"{export_file}:{line_number}: expected title, duration and artist")
+                if not re.fullmatch(r"\d+:[0-5]\d(?:\.\d+)?", row[1]):
+                    raise ValueError(f"{export_file}:{line_number}: duration must be M:SS")
+                minutes, seconds = map(float, row[1].split(":"))
+                duration = minutes * 60 + seconds
+                if not math.isfinite(duration) or duration <= 0:
+                    raise ValueError(f"{export_file}:{line_number}: duration must be positive and finite")
+                playlist.append((duration, row[2], row[0]))
+        if not playlist:
+            raise ValueError(f"{export_file}: playlist is empty")
 
+        tracks = []
+        next_row = 0
+        for start, end in self.detect_tracks():
+            candidates = []
+            for index in range(next_row, len(playlist)):
+                for count in (1, 2):
+                    entries = playlist[index:index + count]
+                    if len(entries) != count:
+                        continue
+                    expected = sum(entry[0] for entry in entries)
+                    error = abs(end - start - expected)
+                    if error <= self.duration_tolerance and (count == 1 or start + entries[0][0] < end):
+                        candidates.append((error, index, count))
+            if not candidates:
+                tracks.append((start, end))
+                continue
+            # Closest duration wins; playlist order resolves equal-duration matches.
+            _, index, count = min(candidates)
+            for offset, (duration, artist, title) in enumerate(playlist[index:index + count]):
+                track_end = end if offset == count - 1 else start + duration
+                tracks.append((start, track_end, artist, title))
+                self.__logger.info('Playlist match: %s -- %s', artist, title)
+                start = track_end
+            next_row = index + count
         return tracks
 
     def create_files(self, tracks: list[tuple] | None = None):
@@ -285,6 +293,8 @@ class MusicExtractor:
             return False
 
         self.__logger.info("Processing files...")
+        self._file_metadata = {}
+        self._created_files = []
         for indx, track_info in enumerate(tracks, start=1):
             start_time, end_time = track_info[0], track_info[1]
             duration = end_time - start_time
@@ -294,7 +304,7 @@ class MusicExtractor:
             )
             duration_mins, duration_secs = int(duration / 60), int(duration % 60)
             self.__logger.info('Created "%s" (duration is %d:%02d)', out_filename, duration_mins, duration_secs)
-            self.__logged_subprocess(
+            process = self.__logged_subprocess(
                 (
                     ffmpeg.input(self.source_file, ss=start_time, t=duration)
                     .output(
@@ -306,7 +316,14 @@ class MusicExtractor:
                 ),
                 stdout=subprocess.PIPE if not self.debug_mode else None,
                 stderr=subprocess.PIPE if not self.debug_mode else None,
-            ).communicate()
+            )
+            process.communicate()
+            if process.returncode != 0:
+                self.__logger.error('Failed to create "%s"', out_filename)
+                continue
+            self._created_files.append(out_filename)
+            if len(track_info) >= 4:
+                self._file_metadata[out_filename] = (track_info[2], track_info[3])
 
         return True
 
@@ -462,17 +479,21 @@ class MusicExtractor:
         :param delay: query delay for acoustid.org - make sure to set <3 to avoid api token being blocked
         :return: returns True for success or False
         """
-        filenames = os.listdir(self.output_dir)
+        filenames = self._created_files if self._created_files is not None else os.listdir(self.output_dir)
         for file in filenames:
-            metadata = self.match_metadata(filepath=file)
+            metadata = self._file_metadata.get(file)
+            from_playlist = metadata is not None
+            if not from_playlist:
+                metadata = self.match_metadata(filepath=file)
             if metadata is None:
                 self.__logger.info("Can not proceed with updating due to no metadata for %s", file)
                 continue
             self.update_metadata(
                 filepath=file, artist=metadata[0], title=metadata[1], new_name=new_name, delete_file=delete_file
             )
-            self.__logger.info("Graceful sleep for %s seconds...", delay)
-            time.sleep(delay)
+            if not from_playlist:
+                self.__logger.info("Graceful sleep for %s seconds...", delay)
+                time.sleep(delay)
 
         return True
 
@@ -510,9 +531,16 @@ def main():
     )
     parser.add_argument(
         "--export-file",
+        "--playlist",
         "-e",
         help="Specify an export file in TSV (title\tduration\tartist\t...)",
         default=None,
+    )
+    parser.add_argument(
+        "--duration-tolerance",
+        type=float,
+        default=3.0,
+        help="Maximum playlist duration mismatch in seconds (default: 3)",
     )
     args = parser.parse_args()
     extractor = MusicExtractor(
@@ -521,6 +549,7 @@ def main():
         output_dir=args.output_dir,
         output_format=args.format,
         export_file=args.export_file,
+        duration_tolerance=args.duration_tolerance,
     )
     # examples
     # detect tracks and create files only (no metadata ops)
